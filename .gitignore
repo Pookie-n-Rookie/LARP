@@ -1,0 +1,43 @@
+# Build artifacts
+build/
+cmake-build-*/
+out/
+
+# CMake generated
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.cmake
+!cmake/CompilerFlags.cmake
+!cmake/Dependencies.cmake
+
+# Compiled binaries
+*.exe
+*.out
+*.dll
+*.so
+*.a
+*.lib
+
+# IDE files
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test output
+Testing/
+*.xml
+
+# Benchmark output
+*.json
+
+# k6 results
+k6_results/

@@ -1,0 +1,64 @@
+flowchart TD
+    Client(["HTTP Clients"])
+
+    subgraph Proxy["Reverse Proxy  (Boost.Asio)"]
+        Listener["Listener"]
+        Session["Session"]
+        ConnPool["Connection Pool"]
+    end
+
+    subgraph Routing["Routing Engine"]
+        Router["Router"]
+        PolicySelector{"Bandit ready?"}
+        AdaptiveRouter["AdaptiveRouter"]
+        FallbackPolicy["Traditional Policy\nRR / LC / WR"]
+    end
+
+    subgraph Bandit["LinUCB Agent  (Eigen)"]
+        ContextBuilder["Context Builder"]
+        LinUCB["LinUCB Agent"]
+        RewardCalc["Reward Calculator"]
+    end
+
+    subgraph Prediction["Prediction  (Eigen)"]
+        FeatureExtractor["Feature Extractor"]
+        LatencyModel["Latency Model"]
+    end
+
+    subgraph Telemetry["Telemetry  (Asio timers)"]
+        HealthChecker["Health Checker"]
+        Collector["Metrics Collector"]
+        StatsStore["Backend Stats Store"]
+    end
+
+    B1["Backend 1"]
+    B2["Backend 2"]
+    BN["Backend N"]
+
+    Client -->|TCP| Listener
+    Listener --> Session
+    Session -->|RequestContext| Router
+    Router --> PolicySelector
+    PolicySelector -->|yes| AdaptiveRouter
+    PolicySelector -->|no / exception| FallbackPolicy
+    AdaptiveRouter --> ContextBuilder
+    ContextBuilder -->|feature matrix| LinUCB
+    LinUCB -->|arm index| AdaptiveRouter
+    AdaptiveRouter -->|BackendId| Router
+    FallbackPolicy -->|BackendId| Router
+    Router -->|BackendId| Session
+    Session --> ConnPool
+    ConnPool --> B1 & B2 & BN
+
+    B1 & B2 & BN -->|response| Session
+    Session -->|RequestOutcome| RewardCalc
+    RewardCalc -->|reward| LinUCB
+
+    HealthChecker --> StatsStore
+    Collector --> StatsStore
+    StatsStore --> FeatureExtractor
+    FeatureExtractor --> ContextBuilder
+    FeatureExtractor --> LatencyModel
+    LatencyModel --> ContextBuilder
+    HealthChecker -.->|probe| B1 & B2 & BN
+    Collector -.->|poll| B1 & B2 & BN

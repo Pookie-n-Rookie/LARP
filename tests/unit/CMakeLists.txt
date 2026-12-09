@@ -1,0 +1,12 @@
+function(larp_unit_test name sources)
+    add_executable(${name} ${sources})
+    target_include_directories(${name} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_link_libraries(${name} PRIVATE GTest::gtest_main Eigen3::Eigen)
+    target_compile_features(${name} PRIVATE cxx_std_20)
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+add_subdirectory(routing)
+add_subdirectory(telemetry)
+add_subdirectory(prediction)
+add_subdirectory(bandit)
