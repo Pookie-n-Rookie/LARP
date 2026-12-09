@@ -1,53 +1,81 @@
-# LARP — Learning-based Adaptive Routing Platform
+# LARP
 
-An intelligent adaptive load balancer written in C++20 that uses a LinUCB contextual bandit
-to route HTTP requests based on observed backend performance.
+A reverse proxy that treats backend selection as a **contextual bandit problem**. Routing decisions are made by a LinUCB agent updated online from observed latency and error rate. A traditional fallback policy handles all traffic when the ML layer is unavailable.
 
-## Overview
+```mermaid
+flowchart TD
+    Client(["HTTP Clients"])
+    Backends(["Backend Servers"])
 
-LARP acts as a reverse proxy that learns, over time, which backend server to send each
-request to by modelling latency, health, connection count, and queue depth as a contextual
-feature vector. Routing decisions improve with every request through an online reward signal.
+    Proxy["Proxy"]
+    Routing["Routing Engine"]
+    Bandit["Bandit"]
+    Prediction["Prediction"]
+    Telemetry["Telemetry"]
 
-## Architecture
+    Client -->|HTTP| Proxy
+    Proxy -->|forward| Backends
+    Backends -->|response| Proxy
+    Proxy -->|RequestContext| Routing
+    Routing -->|BackendId| Proxy
+    Routing -->|arm select| Bandit
+    Bandit -->|arm index| Routing
+    Bandit -->|query features| Prediction
+    Prediction -->|read metrics| Telemetry
+    Telemetry -.->|probe and poll| Backends
+```
 
-See [docs/architecture.md](docs/architecture.md) for the full system diagram and component
-descriptions.
+## Directory
 
-## Technology Stack
+```
+LARP/
+├── proxy/          Layer 1  — HTTP listener, session, connection pool
+├── routing/        Layer 2  — backend selection policies and fallback logic
+├── telemetry/      Layer 3  — health checker, metrics collector, stats store
+├── prediction/     Layer 4  — feature extraction and online latency model
+├── bandit/         Layer 4  — LinUCB agent and reward calculator
+├── common/         shared types: BackendId, RequestContext, BackendMetrics
+├── cmake/          compiler flags and dependency fetching
+├── config/         runtime configuration (larp.json)
+├── benchmarks/     Google Benchmark targets
+├── tests/          unit and integration tests
+└── scripts/        k6 load test scripts
+```
 
-| Concern       | Library / Tool       |
-|---------------|----------------------|
-| Networking    | Boost.Asio           |
-| Linear algebra| Eigen                |
-| Build system  | CMake ≥ 3.20         |
-| Compiler      | GCC with C++20       |
-| Unit tests    | Google Test          |
-| Benchmarks    | Google Benchmark     |
-| Load testing  | k6                   |
+Each layer directory contains a `README.md` with its architecture diagram and component table.
 
-## Building
+## Stack
 
-```bash
+| Component | Library |
+|---|---|
+| Async I/O | Boost.Asio |
+| Linear algebra | Eigen 3 |
+| Build | CMake ≥ 3.20, C++20 |
+| Unit tests | Google Test |
+| Benchmarks | Google Benchmark |
+| Load tests | k6 |
+
+## Build
+
+```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
 
-## Running Tests
+## Test
 
-```bash
-cd build && ctest --output-on-failure
+```sh
+ctest --test-dir build --output-on-failure
 ```
 
-## Running Benchmarks
+## Benchmark
 
-```bash
-./build/benchmarks/bench_routing
-./build/benchmarks/bench_bandit
+```sh
+./build/benchmarks/<target>
 ```
 
-## Load Testing
+## Load Test
 
-```bash
+```sh
 k6 run scripts/k6/basic_load.js
 ```

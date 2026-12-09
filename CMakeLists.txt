@@ -10,6 +10,13 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 include(CompilerFlags)
 include(Dependencies)
 
-add_subdirectory(src)
+# Layer subdirectories — uncomment as implementations are added
+# add_subdirectory(proxy)
+# add_subdirectory(routing)
+# add_subdirectory(telemetry)
+# add_subdirectory(prediction)
+# add_subdirectory(bandit)
+# add_subdirectory(common)
+
 add_subdirectory(tests)
 add_subdirectory(benchmarks)
