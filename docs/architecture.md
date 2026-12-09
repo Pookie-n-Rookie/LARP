@@ -17,41 +17,41 @@ least-connections, or weighted-random) handles all traffic without any degradati
 
 ```mermaid
 flowchart TD
-    Client(["HTTP Clients\n(browsers / k6 / curl)"])
+    Client(["HTTP Clients"])
 
-    subgraph Proxy["Reverse Proxy  (Boost.Asio)"]
-        Listener["Listener\naccepts TCP connections"]
-        Session["Session\nparses HTTP, relays response"]
-        ConnPool["Connection Pool\nreuses backend sockets"]
+    subgraph Proxy["Reverse Proxy - Boost.Asio"]
+        Listener["Listener"]
+        Session["Session"]
+        ConnPool["Connection Pool"]
     end
 
-    subgraph Routing["Routing Engine"]
-        Router["Router\ncoordinates policy + fallback"]
-        PolicySelector{"Is bandit\nready?"}
-        AdaptiveRouter["AdaptiveRouter\nML-driven selection"]
-        FallbackPolicy["Traditional Policy\nRR / LC / WR"]
+    subgraph RoutingLayer["Routing Engine"]
+        Router["Router"]
+        PolicySelector{"Bandit ready?"}
+        AdaptiveRouter["Adaptive Router"]
+        FallbackPolicy["Traditional Policy - RR / LC / WR"]
     end
 
-    subgraph Bandit["LinUCB Agent  (Eigen)"]
-        ContextBuilder["Context Builder\nassembles feature matrix"]
-        LinUCB["LinUCB Agent\nselects arm by UCB score"]
-        RewardCalc["Reward Calculator\nlatency + status → scalar"]
+    subgraph BanditLayer["LinUCB Agent - Eigen"]
+        ContextBuilder["Context Builder"]
+        LinUCB["LinUCB Agent"]
+        RewardCalc["Reward Calculator"]
     end
 
-    subgraph Prediction["Prediction Layer  (Eigen)"]
-        FeatureExtractor["Feature Extractor\nconnections · queue · CPU · EWMA"]
-        LatencyModel["Latency Model\nonline ridge regression"]
+    subgraph PredLayer["Prediction Layer - Eigen"]
+        FeatureExtractor["Feature Extractor"]
+        LatencyModel["Latency Model"]
     end
 
-    subgraph Telemetry["Telemetry Layer  (Boost.Asio timers)"]
-        HealthChecker["Health Checker\nperiodic TCP/HTTP probe"]
-        Collector["Metrics Collector\npolls CPU · queue · connections"]
-        StatsStore["Backend Stats Store\natomic per-backend snapshot"]
+    subgraph TelemetryLayer["Telemetry - Boost.Asio timers"]
+        HealthChecker["Health Checker"]
+        Collector["Metrics Collector"]
+        StatsStore["Backend Stats Store"]
     end
 
-    Backend1["Backend 1"]
-    Backend2["Backend 2"]
-    BackendN["Backend N"]
+    B1["Backend 1"]
+    B2["Backend 2"]
+    BN["Backend N"]
 
     %% request path
     Client -->|TCP| Listener
@@ -59,32 +59,38 @@ flowchart TD
     Session -->|RequestContext| Router
     Router --> PolicySelector
     PolicySelector -->|yes| AdaptiveRouter
-    PolicySelector -->|no / error| FallbackPolicy
+    PolicySelector -->|no or exception| FallbackPolicy
     AdaptiveRouter --> ContextBuilder
     ContextBuilder -->|feature matrix| LinUCB
-    LinUCB -->|chosen arm index| AdaptiveRouter
+    LinUCB -->|arm index| AdaptiveRouter
     AdaptiveRouter -->|BackendId| Router
     FallbackPolicy -->|BackendId| Router
     Router -->|BackendId| Session
     Session --> ConnPool
-    ConnPool -->|forwarded request| Backend1
-    ConnPool -->|forwarded request| Backend2
-    ConnPool -->|forwarded request| BackendN
+    ConnPool -->|forward| B1
+    ConnPool -->|forward| B2
+    ConnPool -->|forward| BN
 
     %% response + reward path
-    Backend1 & Backend2 & BackendN -->|HTTP response| Session
-    Session -->|RequestOutcome\n(latency, status)| RewardCalc
-    RewardCalc -->|scalar reward| LinUCB
+    B1 -->|HTTP response| Session
+    B2 -->|HTTP response| Session
+    BN -->|HTTP response| Session
+    Session -->|RequestOutcome| RewardCalc
+    RewardCalc -->|reward signal| LinUCB
 
     %% telemetry feeds
     HealthChecker -->|healthy flag| StatsStore
     Collector -->|metrics snapshot| StatsStore
     StatsStore -->|BackendMetrics| FeatureExtractor
-    FeatureExtractor -->|VectorXd| ContextBuilder
-    FeatureExtractor -->|VectorXd| LatencyModel
+    FeatureExtractor -->|feature vector| ContextBuilder
+    FeatureExtractor -->|feature vector| LatencyModel
     LatencyModel -->|predicted latency| ContextBuilder
-    HealthChecker -.->|probe| Backend1 & Backend2 & BackendN
-    Collector -.->|poll| Backend1 & Backend2 & BackendN
+    HealthChecker -.->|probe| B1
+    HealthChecker -.->|probe| B2
+    HealthChecker -.->|probe| BN
+    Collector -.->|poll| B1
+    Collector -.->|poll| B2
+    Collector -.->|poll| BN
 ```
 
 ---
