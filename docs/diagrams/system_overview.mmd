@@ -1,75 +1,20 @@
 flowchart TD
     Client(["HTTP Clients"])
+    Backends(["Backend Servers"])
 
-    subgraph Proxy["Reverse Proxy - Boost.Asio"]
-        Listener["Listener"]
-        Session["Session"]
-        ConnPool["Connection Pool"]
-    end
+    Proxy["Proxy Layer"]
+    Routing["Routing Engine"]
+    Bandit["Bandit Layer"]
+    Prediction["Prediction Layer"]
+    Telemetry["Telemetry Layer"]
 
-    subgraph RoutingLayer["Routing Engine"]
-        Router["Router"]
-        PolicySelector{"Bandit ready?"}
-        AdaptiveRouter["Adaptive Router"]
-        FallbackPolicy["Traditional Policy - RR / LC / WR"]
-    end
-
-    subgraph BanditLayer["LinUCB Agent - Eigen"]
-        ContextBuilder["Context Builder"]
-        LinUCB["LinUCB Agent"]
-        RewardCalc["Reward Calculator"]
-    end
-
-    subgraph PredLayer["Prediction Layer - Eigen"]
-        FeatureExtractor["Feature Extractor"]
-        LatencyModel["Latency Model"]
-    end
-
-    subgraph TelemetryLayer["Telemetry - Boost.Asio timers"]
-        HealthChecker["Health Checker"]
-        Collector["Metrics Collector"]
-        StatsStore["Backend Stats Store"]
-    end
-
-    B1["Backend 1"]
-    B2["Backend 2"]
-    BN["Backend N"]
-
-    %% request path
-    Client -->|TCP| Listener
-    Listener --> Session
-    Session -->|RequestContext| Router
-    Router --> PolicySelector
-    PolicySelector -->|yes| AdaptiveRouter
-    PolicySelector -->|no or exception| FallbackPolicy
-    AdaptiveRouter --> ContextBuilder
-    ContextBuilder -->|feature matrix| LinUCB
-    LinUCB -->|arm index| AdaptiveRouter
-    AdaptiveRouter -->|BackendId| Router
-    FallbackPolicy -->|BackendId| Router
-    Router -->|BackendId| Session
-    Session --> ConnPool
-    ConnPool -->|forward| B1
-    ConnPool -->|forward| B2
-    ConnPool -->|forward| BN
-
-    %% response + reward path
-    B1 -->|HTTP response| Session
-    B2 -->|HTTP response| Session
-    BN -->|HTTP response| Session
-    Session -->|RequestOutcome| RewardCalc
-    RewardCalc -->|reward signal| LinUCB
-
-    %% telemetry feeds
-    HealthChecker -->|healthy flag| StatsStore
-    Collector -->|metrics snapshot| StatsStore
-    StatsStore -->|BackendMetrics| FeatureExtractor
-    FeatureExtractor -->|feature vector| ContextBuilder
-    FeatureExtractor -->|feature vector| LatencyModel
-    LatencyModel -->|predicted latency| ContextBuilder
-    HealthChecker -.->|probe| B1
-    HealthChecker -.->|probe| B2
-    HealthChecker -.->|probe| BN
-    Collector -.->|poll| B1
-    Collector -.->|poll| B2
-    Collector -.->|poll| BN
+    Client -->|HTTP| Proxy
+    Proxy -->|forward| Backends
+    Backends -->|response| Proxy
+    Proxy -->|RequestContext| Routing
+    Routing -->|BackendId| Proxy
+    Routing -->|arm select| Bandit
+    Bandit -->|arm index| Routing
+    Bandit -->|query features| Prediction
+    Prediction -->|read metrics| Telemetry
+    Telemetry -.->|probe and poll| Backends

@@ -1,345 +1,259 @@
 # LARP — System Architecture
 
-## 1. Overview
-
-LARP is a reverse proxy that learns, over time, which backend server to send each HTTP request
-to. It does this by treating backend selection as a **contextual bandit problem**: each backend
-is an arm, each request provides a context (backend load, latency, health), and the observed
-response time is converted into a reward signal that updates a LinUCB model online.
-
-The system is designed so that the ML component is **entirely optional at runtime**. If the
-bandit is not ready, fails, or is disabled via config, a traditional routing policy (round-robin,
-least-connections, or weighted-random) handles all traffic without any degradation.
+LARP is a reverse proxy that treats backend selection as a **contextual bandit problem**.
+Each request's routing decision is made by a LinUCB agent, updated online from observed
+latency and status. If the ML component is unavailable, a traditional policy handles traffic
+with no degradation.
 
 ---
 
-## 2. Architecture Diagram
+## Layer Connections
+
+High-level view of how the five layers interact.
 
 ```mermaid
 flowchart TD
     Client(["HTTP Clients"])
+    Backends(["Backend Servers"])
 
-    subgraph Proxy["Reverse Proxy - Boost.Asio"]
-        Listener["Listener"]
-        Session["Session"]
-        ConnPool["Connection Pool"]
-    end
+    Proxy["Proxy Layer"]
+    Routing["Routing Engine"]
+    Bandit["Bandit Layer"]
+    Prediction["Prediction Layer"]
+    Telemetry["Telemetry Layer"]
 
-    subgraph RoutingLayer["Routing Engine"]
-        Router["Router"]
-        PolicySelector{"Bandit ready?"}
-        AdaptiveRouter["Adaptive Router"]
-        FallbackPolicy["Traditional Policy - RR / LC / WR"]
-    end
+    Client -->|HTTP| Proxy
+    Proxy -->|forward| Backends
+    Backends -->|response| Proxy
+    Proxy -->|RequestContext| Routing
+    Routing -->|BackendId| Proxy
+    Routing -->|arm select| Bandit
+    Bandit -->|arm index| Routing
+    Bandit -->|query features| Prediction
+    Prediction -->|read metrics| Telemetry
+    Telemetry -.->|probe and poll| Backends
+```
 
-    subgraph BanditLayer["LinUCB Agent - Eigen"]
-        ContextBuilder["Context Builder"]
-        LinUCB["LinUCB Agent"]
-        RewardCalc["Reward Calculator"]
-    end
+---
 
-    subgraph PredLayer["Prediction Layer - Eigen"]
-        FeatureExtractor["Feature Extractor"]
-        LatencyModel["Latency Model"]
-    end
+## Layer 1 — Proxy
 
-    subgraph TelemetryLayer["Telemetry - Boost.Asio timers"]
-        HealthChecker["Health Checker"]
-        Collector["Metrics Collector"]
-        StatsStore["Backend Stats Store"]
-    end
+Accepts client connections, forwards requests, relays responses, records outcomes.
 
-    B1["Backend 1"]
-    B2["Backend 2"]
-    BN["Backend N"]
+```mermaid
+flowchart LR
+    Client(["HTTP Client"])
+    Listener["Listener"]
+    Session["Session"]
+    ConnPool["Connection Pool"]
+    Router(["Routing Engine"])
+    Backend(["Backend Server"])
 
-    %% request path
     Client -->|TCP| Listener
-    Listener --> Session
+    Listener -->|spawns| Session
     Session -->|RequestContext| Router
-    Router --> PolicySelector
-    PolicySelector -->|yes| AdaptiveRouter
-    PolicySelector -->|no or exception| FallbackPolicy
-    AdaptiveRouter --> ContextBuilder
-    ContextBuilder -->|feature matrix| LinUCB
-    LinUCB -->|arm index| AdaptiveRouter
-    AdaptiveRouter -->|BackendId| Router
-    FallbackPolicy -->|BackendId| Router
     Router -->|BackendId| Session
-    Session --> ConnPool
-    ConnPool -->|forward| B1
-    ConnPool -->|forward| B2
-    ConnPool -->|forward| BN
-
-    %% response + reward path
-    B1 -->|HTTP response| Session
-    B2 -->|HTTP response| Session
-    BN -->|HTTP response| Session
-    Session -->|RequestOutcome| RewardCalc
-    RewardCalc -->|reward signal| LinUCB
-
-    %% telemetry feeds
-    HealthChecker -->|healthy flag| StatsStore
-    Collector -->|metrics snapshot| StatsStore
-    StatsStore -->|BackendMetrics| FeatureExtractor
-    FeatureExtractor -->|feature vector| ContextBuilder
-    FeatureExtractor -->|feature vector| LatencyModel
-    LatencyModel -->|predicted latency| ContextBuilder
-    HealthChecker -.->|probe| B1
-    HealthChecker -.->|probe| B2
-    HealthChecker -.->|probe| BN
-    Collector -.->|poll| B1
-    Collector -.->|poll| B2
-    Collector -.->|poll| BN
+    Session -->|acquire socket| ConnPool
+    ConnPool -->|socket| Session
+    Session -->|HTTP| Backend
+    Backend -->|response| Session
+    Session -->|relay| Client
+    Session -->|RequestOutcome| Router
 ```
 
----
-
-## 3. Component Responsibilities
-
-### 3.1 Reverse Proxy (proxy/)
-
-| Class | Responsibility |
+| Class | Role |
 |---|---|
-| `Listener` | Binds to configured address/port, accepts TCP connections, spawns one `Session` per connection. |
-| `Session` | Owns the full request lifecycle: read → route → forward → relay response → record outcome. Each session is a coroutine or async state machine on the Asio strand. |
-| `ConnectionPool` | Maintains a pool of idle TCP sockets per backend. Avoids per-request TCP handshake overhead. Evicts connections to backends that become unhealthy. |
+| `Listener` | Binds to configured port, accepts TCP connections, spawns one `Session` per connection. |
+| `Session` | Owns the full request lifecycle: read → route → forward → relay → record outcome. |
+| `ConnectionPool` | Reuses idle sockets per backend. Evicts sockets to unhealthy backends. |
 
-**Why Boost.Asio?**
-Asio's proactor model gives us non-blocking I/O on a fixed-size thread pool. For a load balancer
-the dominant cost is I/O waiting, not CPU — so one thread per connection would waste memory on
-tens of thousands of concurrent connections.
+---
 
-### 3.2 Routing Engine (routing/)
+## Layer 2 — Routing Engine
 
-| Class | Responsibility |
+Selects a backend for each request using the configured policy.
+
+```mermaid
+flowchart TD
+    Request["Incoming Request"]
+    Router["Router"]
+    CheckH{"Healthy backends?"}
+    Err["503 Unavailable"]
+    CheckB{"Bandit ready?"}
+    FP["Traditional Policy"]
+    AR["Adaptive Router"]
+    CB["Context Builder"]
+    UCB["LinUCB Agent"]
+    Result["Selected BackendId"]
+
+    Request --> Router
+    Router --> CheckH
+    CheckH -->|none| Err
+    CheckH -->|some| CheckB
+    CheckB -->|no - warm-up| FP
+    CheckB -->|exception| FP
+    CheckB -->|yes| AR
+    AR --> CB
+    CB -->|feature matrix| UCB
+    UCB -->|arm index| AR
+    AR --> Result
+    FP --> Result
+```
+
+| Class | Role |
 |---|---|
-| `IRoutingPolicy` | Pure virtual interface. Every policy — traditional or adaptive — implements `select()` and optionally `on_outcome()`. |
-| `Router` | Holds a primary policy and a fallback policy. Calls `select()`, handles the case of an empty candidate list (all backends down), and dispatches `on_outcome()` after every request. |
-| `RoundRobinPolicy` | Atomic counter mod N. Stateless beyond the counter. |
-| `LeastConnectionsPolicy` | Reads `active_connections` from `BackendStatsStore`, picks the minimum. |
-| `WeightedRandomPolicy` | Builds a weighted discrete distribution once at startup, samples it per request. |
-| `AdaptiveRouter` | Wraps LinUCB. During warm-up it transparently delegates to the fallback policy. After warm-up it uses the bandit. On any exception it falls back silently. |
+| `IRoutingPolicy` | Interface every policy implements: `select()` and `on_outcome()`. |
+| `Router` | Dispatches to primary policy, falls back on exception or empty candidate list. |
+| `RoundRobinPolicy` | Atomic counter mod N. |
+| `LeastConnectionsPolicy` | Picks backend with lowest `active_connections`. |
+| `WeightedRandomPolicy` | Samples a weighted distribution by configured backend weight. |
+| `AdaptiveRouter` | Delegates to LinUCB when ready; delegates to fallback otherwise. |
 
-**Why a policy interface instead of if/else?**
-Adding a new algorithm (e.g. P2C, IPVS-style) requires only implementing the interface and
-registering it in config — no changes to `Router`, `Session`, or any other class.
+---
 
-### 3.3 Telemetry Layer (telemetry/)
+## Layer 3 — Telemetry
 
-| Class | Responsibility |
+Monitors backend health and metrics, keeps the Stats Store current.
+
+```mermaid
+flowchart TD
+    subgraph Backends["Backend Servers"]
+        B1["Backend 1"]
+        B2["Backend 2"]
+        BN["Backend N"]
+    end
+
+    HC["Health Checker"]
+    Col["Metrics Collector"]
+    Store["Stats Store"]
+    FE(["Feature Extractor"])
+
+    HC -.->|TCP probe| B1
+    HC -.->|TCP probe| B2
+    HC -.->|TCP probe| BN
+    Col -.->|HTTP poll| B1
+    Col -.->|HTTP poll| B2
+    Col -.->|HTTP poll| BN
+    HC -->|healthy flag| Store
+    Col -->|metrics snapshot| Store
+    Store -->|BackendMetrics| FE
+```
+
+| Class | Role |
 |---|---|
-| `BackendStatsStore` | Thread-safe store. Each backend has a `BackendMetrics` struct with `std::atomic` fields so the routing hot path can read without locking. |
-| `MetricsCollector` | Runs on a separate Asio timer. At each tick it queries each backend's metrics endpoint (or sidecar agent). Updates `BackendStatsStore`. |
-| `HealthChecker` | Runs on a separate Asio timer. Attempts a TCP connect or GET `/health`. Flips the `healthy` atomic flag. The routing engine never selects a backend with `healthy == false`. |
+| `BackendStatsStore` | Per-backend `std::atomic` fields — lock-free reads on the routing hot path. |
+| `MetricsCollector` | Asio timer loop, polls each backend for CPU, connections, queue depth, latency. |
+| `HealthChecker` | Asio timer loop, TCP/HTTP probe, flips the `healthy` flag in the store. |
 
-**Why atomic fields instead of a mutex?**
-The routing hot path reads metrics on every incoming request. A mutex would serialize all
-concurrent requests through a single lock. Atomic reads are lock-free and cheap; occasional
-stale reads (by a few microseconds) are acceptable for routing decisions.
+---
 
-### 3.4 Prediction Layer (prediction/)
+## Layer 4 — Prediction and Bandit
 
-| Class | Responsibility |
+Builds context vectors, selects an arm via LinUCB, computes and feeds back reward.
+
+```mermaid
+flowchart TD
+    Store["Stats Store"]
+    FE["Feature Extractor"]
+    LM["Latency Model"]
+    CB["Context Builder"]
+    Agent["LinUCB Agent"]
+    RC["Reward Calculator"]
+    Outcome["Request Outcome"]
+
+    Store -->|BackendMetrics| FE
+    FE -->|feature vector| LM
+    FE -->|feature vector| CB
+    LM -->|predicted latency| CB
+    CB -->|context matrix| Agent
+    Agent -->|arm index| Routing(["Routing Engine"])
+    Routing -->|completed request| Outcome
+    Outcome -->|latency and status| RC
+    RC -->|reward| Agent
+```
+
+| Class | Role |
 |---|---|
-| `FeatureExtractor` | Reads `BackendMetrics` for one backend and returns a fixed-dimension `Eigen::VectorXd`. Features: `active_connections`, `queue_length`, `cpu_usage_pct`, `ewma_latency_ms`, `healthy` (as 0/1). |
-| `ILatencyModel` | Interface for a model predicting response latency from a feature vector. The concrete implementation will be online ridge regression via Eigen. |
+| `FeatureExtractor` | Reads `BackendMetrics`, returns a `kFeatureDim`-dimensional `Eigen::VectorXd`. |
+| `ILatencyModel` | Interface for online latency prediction (concrete: ridge regression via Eigen). |
+| `ContextBuilder` | Stacks per-backend feature vectors into a matrix for LinUCB. |
+| `LinUCBAgent` | Maintains per-arm A matrix and b vector, selects by UCB score, updates on reward. |
+| `RewardCalculator` | Converts `RequestOutcome` to scalar reward ∈ [0, 1]. |
 
-**Why a separate prediction layer?**
-LinUCB already has an implicit model of expected reward per arm. The `LatencyModel` serves a
-different purpose: it can predict latency for backends that have been rarely chosen (exploration
-in low-traffic conditions). It also exposes a clean seam for swapping in a more complex model
-later without touching the bandit code.
+---
 
-### 3.5 LinUCB Agent (bandit/)
+## Reward Function
 
-| Class | Responsibility |
+$$r = \begin{cases} 0 & \text{if timeout or 5xx} \\ e^{-\lambda} & \text{otherwise} \end{cases}
+\qquad \lambda = \frac{\text{latency\_ms}}{\text{target\_latency\_ms}}$$
+
+| Scenario | Reward |
 |---|---|
-| `ContextBuilder` | Calls `FeatureExtractor` for each candidate backend and stacks the vectors into a matrix (shape: `kFeatureDim × num_candidates`). |
-| `LinUCBAgent` | Implements the LinUCB-Disjoint algorithm (Li et al., 2010). Maintains per-arm `A` matrix and `b` vector. Selects the arm with the highest UCB score. Updates model on reward. |
-| `RewardCalculator` | Converts `RequestOutcome` → scalar reward ∈ [0, 1]. |
+| Timeout | 0.0 — socket evicted from pool |
+| 5xx status | 0.0 — arm accumulates no positive signal |
+| latency = target | $e^{-1} \approx 0.37$ |
+| latency = 3× target | $e^{-3} \approx 0.05$ |
+| `target_latency_ms` = 0 | clamped to 1 ms to avoid division by zero |
+| latency = 0 ms | clamped to 0.1 ms to avoid reward = 1.0 on loopback |
 
 ---
 
-## 4. Data Flow
+## LinUCB Algorithm
 
-### 4.1 Request Path (hot path, latency-critical)
+For arm $a$ with context vector $x \in \mathbb{R}^d$:
 
-```
-Client TCP connect
-  → Listener::accept()
-  → Session::start()
-  → Session reads HTTP request
-  → Router::route(RequestContext)
-      → AdaptiveRouter::select(ctx, healthy_candidates)
-          → ContextBuilder::build(candidates)        // read StatsStore
-          → LinUCBAgent::select_arm(context_matrix)  // O(d²) per arm
-          → returns BackendId
-      [fallback: RoundRobinPolicy::select()]
-  → Session forwards to backend via ConnectionPool
-  → Session relays backend response to client
-  → Session records RequestOutcome
-  → Router::record_outcome(outcome)
-      → RewardCalculator::compute(outcome)           // O(1)
-      → LinUCBAgent::update(arm, context, reward)    // O(d²)
-```
+$$\text{UCB}_a = x^\top \theta_a + \alpha \sqrt{x^\top A_a^{-1} x}$$
 
-The hot path runs entirely in the Asio thread pool. The LinUCB `select_arm` is O(d²) per arm
-where d = `kFeatureDim` = 5. With 10 backends that is 10 × 25 = 250 floating-point operations —
-nanoseconds, not microseconds.
-
-### 4.2 Telemetry Path (background, timer-driven)
-
-```
-Every health_check_interval_ms:
-  HealthChecker probes each backend
-  → sets StatsStore.healthy[backend]
-
-Every metrics_poll_interval_ms:
-  MetricsCollector polls each backend
-  → updates StatsStore: active_connections, queue_length, cpu_usage_pct, ewma_latency_ms
-```
-
----
-
-## 5. Reward Function Design
-
-### 5.1 Goal
-
-The reward must reflect what we actually want to optimise: **fast, successful responses**. It
-must be bounded in [0, 1] so the LinUCB updates remain numerically stable.
-
-### 5.2 Formula
-
-```
-timeout or 5xx status  →  reward = 0.0
-
-otherwise:
-  latency_ratio = latency_ms / target_latency_ms
-  reward = exp(-latency_ratio)
-```
-
-`exp(-x)` has the properties we need:
-- `exp(0)` = 1.0 when latency = 0 (theoretical perfect response).
-- `exp(-1)` ≈ 0.37 when latency = target_latency_ms (acceptable, not great).
-- `exp(-3)` ≈ 0.05 when latency = 3× target (very slow, nearly zero reward).
-- Always in (0, 1], never negative.
-
-### 5.3 Edge Cases
-
-| Scenario | Handling |
+| Symbol | Definition |
 |---|---|
-| Backend returns 5xx | reward = 0. The arm's b vector stops accumulating positive signal. |
-| Request times out | reward = 0. The connection pool also evicts the socket. |
-| Backend is unhealthy | Never enters the candidate list. Never selected. |
-| All backends unhealthy | `Router::route()` returns `nullopt`. Session responds 503. |
-| Bandit not yet ready (warm-up) | `AdaptiveRouter` delegates to fallback policy transparently. |
-| Exception in bandit code | `AdaptiveRouter::select()` catches, logs, delegates to fallback. |
-| `target_latency_ms` = 0 (misconfiguration) | RewardCalculator clamps to minimum 1 ms to avoid division by zero. |
-| Backend latency is exactly 0 ms | Clamped to 0.1 ms (sub-millisecond responses are real but we don't want reward = 1.0 for local loopback). |
+| $A_a$ | $I_d + \sum_t x_t x_t^\top$ — d×d, initialised to identity |
+| $b_a$ | $\sum_t r_t x_t$ — d-vector, initialised to zero |
+| $\theta_a$ | $A_a^{-1} b_a$ — ridge regression estimate |
+| $\alpha$ | Exploration parameter — `bandit.alpha` in config (default 1.0) |
+
+**Update on reward $r$:**
+
+$$A_a \leftarrow A_a + x x^\top \qquad b_a \leftarrow b_a + r x$$
 
 ---
 
-## 6. LinUCB — Algorithm Detail
+## Fallback Chain
 
-**LinUCB-Disjoint** (one independent model per arm):
-
-For arm `a` with context vector `x` (d-dimensional):
 ```
-UCB_a = x^T θ_a  +  α √(x^T A_a⁻¹ x)
-```
-Where:
-- `A_a` = `I_d + Σ x_t x_t^T`  (d×d, starts as identity)
-- `b_a` = `Σ r_t x_t`  (d-vector, starts as zero)
-- `θ_a` = `A_a⁻¹ b_a`  (ridge regression estimate)
-- `α` = exploration parameter (config: `bandit.alpha`, default 1.0)
-
-**Update on observed reward `r`:**
-```
-A_a  ←  A_a + x x^T
-b_a  ←  b_a + r x
+1. AdaptiveRouter   →  LinUCB (normal path)
+2. AdaptiveRouter   →  Traditional Policy (exception or warm-up)
+3. Router           →  503 (no healthy backends)
+4. HealthChecker    →  marks backend unhealthy (excluded from all policies)
 ```
 
-**Why disjoint?**
-Each backend has its own characteristics. A backend on a faster machine should not share its
-model weights with a slower backend. Disjoint LinUCB keeps arm models independent.
-
-**Why not a neural network?**
-LinUCB has a closed-form update, no gradient descent, no learning rate tuning, and converges
-quickly with a small number of arms and features. It is interpretable, fast, and appropriate
-for this problem size.
+Warm-up: `LinUCBAgent::is_ready()` returns false until `bandit.warmup_requests` have been
+processed. All traffic routes through the traditional policy during this period.
 
 ---
 
-## 7. Fallback and Safety Mechanisms
+## Module Dependency Graph
 
+```mermaid
+flowchart TD
+    proxy --> routing
+    routing --> bandit
+    routing --> telemetry
+    bandit --> prediction
+    bandit --> common
+    prediction --> telemetry
+    prediction --> common
+    telemetry --> common
 ```
-Primary path:    AdaptiveRouter  → LinUCB
-Fallback level 1: AdaptiveRouter catches exception → RoundRobin (or config-chosen policy)
-Fallback level 2: Router gets nullopt from policy → 503 to client
-Fallback level 3: HealthChecker marks backend unhealthy → excluded from all policies
-```
 
-The fallback chain is a **hard compile-time guarantee** via the `IRoutingPolicy` interface:
-any policy that returns `nullopt` is handled identically, so the Router never reaches undefined
-state.
-
-**Warm-up period:**
-`LinUCBAgent::is_ready()` returns false until `warmup_requests` (config) have been processed.
-During warm-up, `AdaptiveRouter` calls the injected fallback policy, ensuring traffic is spread
-across all backends before the bandit starts exploiting.
+No circular dependencies. A module may only include headers from modules below it.
 
 ---
 
-## 8. Traditional Policies as Baselines
+## Policy Comparison
 
-LARP will record per-policy metrics so the adaptive algorithm can be compared against
-baselines under the same traffic load:
-
-| Policy | When useful |
-|---|---|
-| `RoundRobinPolicy` | Uniform, homogeneous backends. Zero overhead. |
-| `LeastConnectionsPolicy` | Backends with variable processing time. Accurate with live connection counts. |
-| `WeightedRandomPolicy` | Heterogeneous backends (different CPU/RAM). Weights set in config. |
-| `AdaptiveRouter` | Variable backend performance, changing load patterns. |
-
-The router can be switched at runtime (or at startup via config) without restarting or
-recompiling.
-
----
-
-## 9. Dependency Graph
-
-No circular dependencies. The DAG flows in one direction:
-
-```
-proxy
-  └─ routing
-       ├─ bandit
-       │    ├─ prediction
-       │    │    └─ telemetry
-       │    │         └─ common
-       │    └─ common
-       └─ telemetry
-            └─ common
-```
-
-Headers in `include/larp/<module>/` enforce this — a module may only include headers from
-modules below it in the DAG.
-
----
-
-## 10. What Is NOT in Phase 1
-
-The following are explicitly deferred:
-
-- Any HTTP parsing (Boost.Beast or manual).
-- Asio io_context wiring.
-- Actual LinUCB matrix arithmetic.
-- Online ridge regression implementation.
-- JSON config loading.
-- Metrics polling protocol (sidecar vs. HTTP endpoint vs. shared memory).
-- Benchmarking against actual backends.
-- TLS / HTTPS support.
-
-Phase 1 is: directory structure, header skeletons, build system wiring, and this document.
+| Policy | Best for | Overhead |
+|---|---|---|
+| `RoundRobinPolicy` | Homogeneous backends, uniform load | Zero |
+| `LeastConnectionsPolicy` | Variable request duration | One atomic read per backend |
+| `WeightedRandomPolicy` | Heterogeneous hardware | One RNG sample |
+| `AdaptiveRouter` | Variable and changing backend performance | O(d²) per arm |
