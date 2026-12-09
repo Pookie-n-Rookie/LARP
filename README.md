@@ -2,6 +2,8 @@
 
 A reverse proxy that treats backend selection as a **contextual bandit problem**. Routing decisions are made by a LinUCB agent updated online from observed latency and error rate. A traditional fallback policy handles all traffic when the ML layer is unavailable.
 
+Every existing load balancer optimises for observed past performance — Envoy, Nginx, HAProxy all track latency history and react to failures. LARP optimises for predicted present performance: it looks at the current state of each backend right now (CPU, connections, queue depth) and routes with principled uncertainty quantification. It also detects when a backend's performance regime permanently shifts and self-heals its model, which no existing open source load balancer does.
+
 ```mermaid
 flowchart TD
     Client(["HTTP Clients"])
@@ -25,6 +27,17 @@ flowchart TD
     Telemetry -.->|probe and poll| Backends
 ```
 
+## What makes it different
+
+| Capability | LARP | Envoy / Nginx / HAProxy |
+|---|---|---|
+| Context-aware routing | Uses current CPU, connections, queue depth per request | No — history-based only |
+| Online learning | Model updates after every request, no offline training | No |
+| Drift detection | CUSUM detects permanent backend regime changes, resets arm | No |
+| Regret tracking | Cumulative regret vs oracle exposed as a metric | No — only latency percentiles |
+| Risk-adjusted routing | Penalises latency variance, not just mean | No |
+| Policy comparison | RR, LC, WR, LinUCB, Thompson Sampling under one interface | Partial |
+
 ## Directory
 
 ```
@@ -33,7 +46,7 @@ LARP/
 ├── routing/        Layer 2  — backend selection policies and fallback logic
 ├── telemetry/      Layer 3  — health checker, metrics collector, stats store
 ├── prediction/     Layer 4  — feature extraction and online latency model
-├── bandit/         Layer 4  — LinUCB agent and reward calculator
+├── bandit/         Layer 4  — LinUCB, Thompson Sampling, CUSUM, regret, risk-adjusted reward
 ├── common/         shared types: BackendId, RequestContext, BackendMetrics
 ├── cmake/          compiler flags and dependency fetching
 ├── config/         runtime configuration (larp.json)
